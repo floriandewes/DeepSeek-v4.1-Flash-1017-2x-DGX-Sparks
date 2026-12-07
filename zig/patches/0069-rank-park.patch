@@ -1,0 +1,930 @@
+diff --git a/zig/src/core/lane_host.zig b/zig/src/core/lane_host.zig
+index 5245739cd..0a850dfb7 100644
+--- a/zig/src/core/lane_host.zig
++++ b/zig/src/core/lane_host.zig
+@@ -35,6 +35,8 @@ const Reason = api.Reason;
+ const Stats = api.Stats;
+ const SubmitError = api.SubmitError;
+ 
++pub const ParkWait = struct { mask: u32, reload: bool, done: bool = false, failed: bool = false };
++
+ pub const LaneHost = struct {
+     gpa: Allocator,
+     io: std.Io,
+@@ -43,6 +45,7 @@ pub const LaneHost = struct {
+     min_match: i64 = 4,
+     mutex: std.Io.Mutex = .init,
+     wake: std.Io.Condition = .init,
++    park_wait: ?*ParkWait = null,
+     queued: std.ArrayList(*Job) = .empty,
+     admitted: std.ArrayList(*Job) = .empty,
+     cancels: std.ArrayList(Id) = .empty,
+@@ -984,6 +987,55 @@ pub const LaneHost = struct {
+         if (h.deliver(job)) h.remove(job);
+     }
+ 
++    pub fn servicePark(h: *LaneHost) void {
++        h.mutex.lockUncancelable(h.io);
++        const w = h.park_wait;
++        h.mutex.unlock(h.io);
++        const op = w orelse return;
++        var failed = false;
++        if (h.core.backend.vtable.park_ranks) |f| {
++            f(h.core.backend.ptr, op.mask, op.reload) catch {
++                failed = true;
++            };
++        } else failed = true;
++        h.mutex.lockUncancelable(h.io);
++        op.failed = failed;
++        op.done = true;
++        if (h.park_wait == op) h.park_wait = null;
++        h.wake.broadcast(h.io);
++        h.mutex.unlock(h.io);
++    }
++
++    pub fn runPark(h: *LaneHost, mask: u32, reload: bool) !void {
++        if (h.core.backend.vtable.park_ranks == null) return error.Unsupported;
++        var op: ParkWait = .{ .mask = mask, .reload = reload };
++        h.mutex.lockUncancelable(h.io);
++        if (h.park_wait != null) {
++            h.mutex.unlock(h.io);
++            return error.Busy;
++        }
++        h.park_wait = &op;
++        h.wake.broadcast(h.io);
++        var spins: u32 = 0;
++        while (!op.done) {
++            h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
++            spins += 1;
++            if (spins > 9000) {
++                if (h.park_wait == &op) h.park_wait = null;
++                h.mutex.unlock(h.io);
++                return error.ParkTimeout;
++            }
++        }
++        const failed = op.failed;
++        h.mutex.unlock(h.io);
++        if (failed) return error.ParkFailed;
++    }
++
++    pub fn residentBits(h: *LaneHost) u32 {
++        const f = h.core.backend.vtable.resident_ranks orelse return 0xffffffff;
++        return f(h.core.backend.ptr);
++    }
++
+     fn run(h: *LaneHost) void {
+         if (h.enter) |e| e.run(e.ctx);
+         while (true) {
+@@ -1015,6 +1067,11 @@ pub const LaneHost = struct {
+                     h.unlock();
+                     continue;
+                 }
++                if (h.park_wait != null) {
++                    h.unlock();
++                    h.servicePark();
++                    continue;
++                }
+                 if (h.cancels.items.len == 0 and ((h.queued.items.len == 0 and h.ready.items.len == 0) or h.admitted.items.len >= h.info_.lanes)) {
+                     const ms: i64 = if (h.pending()) poll_ns / std.time.ns_per_ms else 100; // work in flight: poll it
+                     h.wake.waitTimeout(h.io, &h.mutex, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
+diff --git a/zig/src/core/lanes/backend.zig b/zig/src/core/lanes/backend.zig
+index b7ef5b3c9..78afa7f97 100644
+--- a/zig/src/core/lanes/backend.zig
++++ b/zig/src/core/lanes/backend.zig
+@@ -73,6 +73,8 @@ pub const Backend = struct {
+         alternatives: ?*const fn (ptr: *anyopaque, s: *Stream, out: []Alternative) anyerror!usize = null,
+         /// The stream left the rounds: free its caches and held drafts.
+         release: *const fn (ptr: *anyopaque, s: *Stream) void,
++        park_ranks: ?*const fn (ptr: *anyopaque, mask: u32, reload: bool) anyerror!void = null,
++        resident_ranks: ?*const fn (ptr: *anyopaque) u32 = null,
+     };
+ 
+     pub fn prefill(b: Backend, s: *Stream) !void {
+diff --git a/zig/src/families/dsv41/lanes.zig b/zig/src/families/dsv41/lanes.zig
+index 40006aaec..9b20ee854 100644
+--- a/zig/src/families/dsv41/lanes.zig
++++ b/zig/src/families/dsv41/lanes.zig
+@@ -59,7 +59,7 @@ pub var logits_sha = false;
+ /// shard_xfer/shard_finish, the digest checks). Both on together share one rank_wire Leader (Lanes.rw, rank 0) and
+ /// one Follower a follower (PairFollower): one Tracker sees every frame of the pair. (Kind 11, the untracked spill
+ /// notes of round 2, is gone: a frame of it is BadFrame.)
+-pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, fill_resume = 12 };
++pub const Kind = enum(u8) { fill_begin = 1, fill_chunk = 2, verify = 3, pass = 4, snap_save = 5, snap_restore = 6, snap_drop = 7, fill_images = 8, done = 9, rank_wire = 10, park = 11, fill_resume = 12, unpark = 13 };
+ 
+ comptime {
+     std.debug.assert(@intFromEnum(Kind.rank_wire) == @import("rank_wire.zig").lanes_kind);
+@@ -476,6 +476,7 @@ pub const Lanes = struct {
+     /// The pair's one rank_wire Leader (native.openPair: agreed with rank_identity's full fingerprint before anything
+     /// spill- or shard-related crosses), shared by the spill tier and the KV parts; owned here (null: neither is on).
+     rw: ?*rank_wire.Leader = null,
++    resident: u32 = 0xffffffff,
+ 
+     pub fn init(gpa: std.mem.Allocator, m: *Model) Lanes {
+         var ln: Lanes = .{ .gpa = gpa, .m = m, .peer = if (m.world > 1) m.peer() else null };
+@@ -514,9 +515,55 @@ pub const Lanes = struct {
+             .draft = draftFn,
+             .probabilities = probabilitiesFn,
+             .release = releaseFn,
++            .park_ranks = parkFn,
++            .resident_ranks = residentFn,
+         } };
+     }
+ 
++    fn parkFn(ptr: *anyopaque, mask: u32, reload: bool) anyerror!void {
++        try of(ptr).parkRanks(mask, reload);
++    }
++
++    fn residentFn(ptr: *anyopaque) u32 {
++        return of(ptr).resident;
++    }
++
++    /// Free or reload the ranks in `mask`. The follower process and the link stay up. The gather is the barrier.
++    pub fn parkRanks(self: *Lanes, mask: u32, reload: bool) !void {
++        const shed = @import("model_park.zig");
++        const kind: Kind = if (reload) .unpark else .park;
++        // The follower frees its copies of kept prompts when it sheds. Drop the same ids here
++        // before that frame, or the next chat restores a snapshot only this rank still has.
++        if (!reload and self.peer != null and (mask & ~@as(u32, 1)) != 0) {
++            var n: usize = 0;
++            while (self.snaps.items.len > 0) {
++                snapDropFn(@ptrCast(self), @ptrCast(self.snaps.items[0]));
++                n += 1;
++            }
++            if (n > 0) std.log.info("rank park: dropped {d} kept prompts before the shed", .{n});
++        }
++        if (try self.begin(kind)) {
++            try self.wire.int(self.gpa, u32, mask);
++            try self.flush();
++        }
++        const bit: u32 = @as(u32, 1) << @intCast(self.m.rank);
++        if (mask & bit != 0) {
++            if (reload) shed.restore(self.m) catch {
++                self.m.heavy = false;
++            } else shed.shed(self.m);
++        }
++        if (self.peer == null) {
++            self.resident = if (self.m.heavy) 1 else 0;
++            if (reload and self.resident & mask != mask) return error.ParkFailed;
++            if (!reload and self.resident & mask != 0) return error.ParkFailed;
++            return;
++        }
++        const now = try shed.barrier(self.m);
++        self.resident = now;
++        if (reload and now & mask != mask) return error.ParkFailed;
++        if (!reload and now & mask != 0) return error.ParkFailed;
++    }
++
+     /// The facts the round loop reads: windows of the pending row and up to the drafter's block, several streams'
+     /// windows in one forward of at most 16 rows (four streams), the drafter's chances, the served lane's round ms.
+     pub fn facts(self: *const Lanes) lanes.Model {
+@@ -1874,7 +1921,9 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+             8 => .fill_images,
+             9 => .done,
+             10 => .rank_wire,
++            11 => .park,
+             12 => .fill_resume,
++            13 => .unpark,
+             else => return error.BadFrame,
+         };
+         if (try r.int(u64) != step) return error.OutOfStep;
+@@ -2008,6 +2057,25 @@ pub fn followPair(gpa: std.mem.Allocator, m: *Model, spill: ?*SpillFollower, fx:
+             },
+             // one rank_wire Follower a rank, for the spill tier's and the KV parts' frames alike
+             .rank_wire => try (pf orelse return error.SpillNotStarted).onFrame(peer, r.rest()), // (rank 0 runs the spill tier)
++            .park, .unpark => {
++                const shed = @import("model_park.zig");
++                const mask = try r.int(u32);
++                const bit: u32 = @as(u32, 1) << @intCast(m.rank);
++                if (mask & bit != 0) {
++                    if (kind == .unpark) shed.restore(m) catch {
++                        m.heavy = false;
++                    } else {
++                        shed.shed(m);
++                        var it = kept.iterator();
++                        while (it.next()) |entry| {
++                            if (spill) |sd| sd.dropSnap(entry.key_ptr.*);
++                            entry.value_ptr.free();
++                        }
++                        kept.clearAndFree(gpa);
++                    }
++                }
++                _ = shed.barrier(m) catch |err| refused(err);
++            },
+             .done => {
+                 if (spill) |sd| {
+                     const left = sd.flush(sd.flush_ns);
+diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
+index aa68d3d9b..df8537327 100644
+--- a/zig/src/families/dsv41/model.zig
++++ b/zig/src/families/dsv41/model.zig
+@@ -98,6 +98,14 @@ pub const Model = struct {
+     cache_file: std.Io.File,
+     ix: rank_cache.Index,
+     w: weights.Weights,
++    park_drafts: bool = false,
++    park_graphs: bool = false,
++    park_graph_cap: usize = 0,
++    park_side: bool = false,
++    park_prefetch: bool = false,
++    park_arena_bytes: usize = 0,
++    park_scratch: bool = false,
++    heavy: bool = true,
+     fan: prompt2d.Fan,
+     comm: comm_mod.Comm,
+     rdma_mod: ?cuda.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
+@@ -243,6 +251,14 @@ pub const Model = struct {
+         errdefer m.cache_file.close(io);
+         const sp = try prompt2d.split(o.rank, o.world);
+         m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts);
++        m.park_drafts = o.drafts;
++        m.park_graphs = o.graphs;
++        m.park_graph_cap = o.graph_cap;
++        m.park_side = o.side;
++        m.park_prefetch = o.prefetch;
++        m.park_arena_bytes = o.arena_bytes;
++        m.park_scratch = true;
++        m.heavy = true;
+         errdefer m.w.deinit();
+         if (o.drafts and m.w.dspark == null) return error.NoDrafter;
+ 
+@@ -527,6 +543,55 @@ pub const Model = struct {
+         return buf[0..ns];
+     }
+ 
++    /// Free the device arena and the streams that sit on it. The weights, the link and the kernels stay.
++    pub fn releaseScratch(m: *Model) void {
++        if (!m.park_scratch) return;
++        m.rd.dropSide(&m.eng);
++        m.rd.dropPrefetch();
++        m.rd.dropShard();
++        m.blas.close();
++        m.arena.deinit();
++        m.park_scratch = false;
++    }
++
++    /// Allocate the arena again after a park, against the weights that are resident now.
++    pub fn bindScratch(m: *Model) !void {
++        if (m.park_scratch) return;
++        if (m.two != null) return error.NotPortedYet;
++        const d = m.ctx.d;
++        const a = m.host.allocator();
++        m.arena = try prompt.Arena.init(d, m.park_arena_bytes);
++        errdefer m.arena.deinit();
++        m.eng.w = &m.w;
++        m.ch = try prompt.Chunk.init(&m.eng, &m.arena, chunk_rows, m.request_cap);
++        if (m.kvs) |*kv| {
++            m.caches = try prompt.Caches.initShard(&m.eng, &m.arena, m.pool_cap, m.streams, kv.sh);
++            try m.ch.useShard(&m.eng, &m.arena, prompt.prompt_fetch_rows, m.request_cap);
++        } else m.caches = try prompt.Caches.init(&m.eng, &m.arena, m.pool_cap, m.streams);
++        m.blas = try cublas.Blas.open(m.stream, m.ch.blas_ws);
++        for (m.rings) |*r| {
++            r.* = try m.arena.take(m.streams * m.eng.ringBytes());
++            try d.check(d.api.cuMemsetD8Async(r.*, 0, m.streams * m.eng.ringBytes(), m.stream.handle), "cuMemsetD8Async");
++        }
++        m.rd = try round.Round.init(&m.eng, &m.arena, a, m.request_cap);
++        if (m.kvs != null) try m.rd.useShard(&m.eng, &m.arena, a);
++        m.amax = try m.arena.take(round.max_rows * 4);
++        if (m.park_side) try m.rd.useSide(&m.eng);
++        if (m.park_prefetch) try m.rd.usePrefetch(&m.eng);
++        if (m.park_drafts) {
++            const sp = try prompt2d.split(m.rank, m.world);
++            m.dpool = try draft.Pool.init(&m.eng, &m.arena, m.streams);
++            m.dr = try draft.Drafter.init(&m.eng, &m.arena, sp);
++            if (m.park_graphs) {
++                if (m.pgraphs == null) m.pgraphs = draft.PassGraphs.init(m.gpa);
++                m.dr.?.graphs = &m.pgraphs.?;
++            }
++        }
++        if (m.park_graphs and m.graphs == null) m.graphs = round.Graphs.init(m.gpa, m.park_graph_cap);
++        try m.stream.synchronize();
++        m.park_scratch = true;
++    }
++
+     pub fn close(m: *Model) void {
+         m.joinAhead();
+         m.stream.synchronize() catch {};
+diff --git a/zig/src/families/dsv41/model_park.zig b/zig/src/families/dsv41/model_park.zig
+new file mode 100644
+index 000000000..e079d80a1
+--- /dev/null
++++ b/zig/src/families/dsv41/model_park.zig
+@@ -0,0 +1,82 @@
++//! Drop one DeepSeek rank's weights without leaving the process or the link.
++const std = @import("std");
++const cuda = @import("cuda");
++const weights = @import("weights.zig");
++const prompt2d = @import("prompt2d.zig");
++const model = @import("model.zig");
++
++const Model = model.Model;
++
++pub fn shed(m: *Model) void {
++    if (!m.heavy) return;
++    m.joinAhead();
++    m.stream.synchronize() catch {};
++    if (m.graphs) |*g| g.deinit();
++    m.graphs = null;
++    if (m.pgraphs) |*g| g.deinit();
++    m.pgraphs = null;
++    if (m.dr) |*dr| dr.graphs = null;
++    m.releaseScratch();
++    m.w.deinit();
++    dropCache(m);
++    m.heavy = false;
++    std.log.info("rank park: rank {d} shed its weights; MemAvailable {d} MiB; the process stays up", .{ m.rank, memAvailable() / (1024 * 1024) });
++}
++
++pub fn restore(m: *Model) !void {
++    if (m.heavy) return;
++    const sp = try prompt2d.split(m.rank, m.world);
++    m.w = try weights.load(m.gpa, m.ctx.d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = m.io } }, m.cfg, sp, m.park_drafts);
++    errdefer m.w.deinit();
++    m.eng.w = &m.w;
++    // The arena (KV, the drafter, the round) stays allocated across a weight shed unless it is rebuilt here.
++    // Leaving it made a reload start ~8 GiB below a cold start and memguard killed the rank.
++    try m.bindScratch();
++    try m.stream.synchronize();
++    dropCache(m);
++    m.heavy = true;
++    std.log.info("rank park: rank {d} loaded its weights again; MemAvailable {d} MiB", .{ m.rank, memAvailable() / (1024 * 1024) });
++}
++
++/// Both ranks enter this after the park frame. The result is the mask of ranks that still hold weights.
++pub fn barrier(m: *Model) !u32 {
++    const n: usize = m.world;
++    var b = try cuda.DeviceBuffer.alloc(m.ctx.d, n * 4);
++    defer b.free();
++    const mine = [4]u8{ if (m.heavy) 1 else 0, 0, 0, 0 };
++    try b.upload(m.rank * 4, &mine);
++    try m.comm.allGatherInPlace(b.ptr, 4, m.stream);
++    try m.stream.synchronize();
++    const out = try m.gpa.alloc(u8, n * 4);
++    defer m.gpa.free(out);
++    try b.download(0, out);
++    var mask: u32 = 0;
++    var i: usize = 0;
++    while (i < n) : (i += 1) {
++        if (out[i * 4] != 0) mask |= @as(u32, 1) << @intCast(i);
++    }
++    return mask;
++}
++
++fn dropCache(m: *Model) void {
++    if (@import("builtin").os.tag != .linux) return;
++    _ = std.os.linux.fadvise(m.cache_file.handle, 0, 0, std.os.linux.POSIX_FADV.DONTNEED);
++}
++
++pub fn memAvailable() u64 {
++    const fd = std.c.open("/proc/meminfo", .{}, @as(c_uint, 0));
++    if (fd < 0) return 0;
++    defer _ = std.c.close(fd);
++    var buf: [4096]u8 = undefined;
++    const n = std.c.read(fd, &buf, buf.len);
++    if (n <= 0) return 0;
++    const text = buf[0..@intCast(n)];
++    const key = "MemAvailable:";
++    const at = std.mem.indexOf(u8, text, key) orelse return 0;
++    var rest = text[at + key.len ..];
++    while (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t')) rest = rest[1..];
++    var end: usize = 0;
++    while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') end += 1;
++    const kb = std.fmt.parseInt(u64, rest[0..end], 10) catch return 0;
++    return kb * 1024;
++}
+diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
+index d77e94b1a..e7c9fe0f6 100644
+--- a/zig/src/families/dsv41/prompt.zig
++++ b/zig/src/families/dsv41/prompt.zig
+@@ -495,6 +495,20 @@ pub const Chunk = struct {
+     /// (64K rows, 18 MiB: a chunk's visible rows up to 64K compressed rows, or its union, or a block's at this
+     /// checkpoint's 512 picks a row 128 rows a block), the renumbered picks, and the union's marks for chunks ending by
+     /// position `positions` (4 bytes a position).
++
++    /// After a park reload the linears' trellis addresses changed. Register counters for the new ones.
++    pub fn rebindCounters(ch: *Chunk, e: *const Engine, a: *Arena) !void {
++        ch.n_counters = 0;
++        var max_gk: usize = 0;
++        var max_gz: usize = 0;
++        for (e.w.layers) |lay| try layerLinears(e, ch, a, lay, &max_gk, &max_gz);
++        try addLinear(e, ch, a, e.w.head, &max_gk, &max_gz);
++        if (e.w.dspark) |ds| {
++            for (ds.blocks) |lay| try layerLinears(e, ch, a, lay, &max_gk, &max_gz);
++            try addLinear(e, ch, a, ds.main_proj, &max_gk, &max_gz);
++        }
++    }
++
+     pub fn useShard(ch: *Chunk, e: *const Engine, a: *Arena, fetch_rows: usize, positions: usize) !void {
+         const c = e.c;
+         ch.sf_rows = fetch_rows;
+diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
+index ecf424730..bd4d45569 100644
+--- a/zig/src/native/cuda.zig
++++ b/zig/src/native/cuda.zig
+@@ -313,6 +313,18 @@ const Host = struct {
+                     return x.inner.vtable.alternatives.?(x.inner.ptr, s, out);
+                 }
+             }.f else null,
++            .park_ranks = if (v.park_ranks != null) struct {
++                fn f(p: *anyopaque, mask: u32, reload: bool) anyerror!void {
++                    const x = bind(p);
++                    return x.inner.vtable.park_ranks.?(x.inner.ptr, mask, reload);
++                }
++            }.f else null,
++            .resident_ranks = if (v.resident_ranks != null) struct {
++                fn f(p: *anyopaque) u32 {
++                    const x = bind(p);
++                    return x.inner.vtable.resident_ranks.?(x.inner.ptr);
++                }
++            }.f else null,
+             .release = struct {
+                 fn f(p: *anyopaque, s: *lanes.Stream) void {
+                     const x = bind(p);
+diff --git a/zig/src/server/rank_park.zig b/zig/src/server/rank_park.zig
+new file mode 100644
+index 000000000..64076f46b
+--- /dev/null
++++ b/zig/src/server/rank_park.zig
+@@ -0,0 +1,352 @@
++//! Token-protected park API. A request for this model asks peers to free the nodes it needs, then reloads only the missing ranks.
++const std = @import("std");
++const api = @import("engine_api");
++const http_conn = @import("http_conn.zig");
++const http_body = @import("http_body.zig");
++const policy = @import("rank_park_policy.zig");
++const Server = @import("server.zig").Server;
++const Conn = http_conn.Conn;
++const Allocator = std.mem.Allocator;
++const LaneHost = api.LaneHost;
++
++const state = struct {
++    var flag: std.atomic.Value(u8) = .init(0);
++    var holder: [64]u8 = undefined;
++    var holder_len: usize = 0;
++    var held_at: i64 = 0;
++    var depth: u32 = 0;
++    var admits: u32 = 0;
++};
++
++pub const Guard = struct { held: bool = false };
++
++pub fn prepare(srv: *Server) !Guard {
++    if (!enabled()) return .{};
++    const name = holderName();
++    try lockAcquire(name);
++    errdefer lockRelease(name);
++    const host = hostOf(srv);
++    const need = try neededMask();
++    const miss = policy.missing(host.residentBits(), need);
++    spinIn();
++    state.admits += 1;
++    spinOut();
++    errdefer {
++        spinIn();
++        if (state.admits > 0) state.admits -= 1;
++        spinOut();
++    }
++    if (miss != 0) {
++        if (!autoLoad()) return error.Parked;
++        try parkPeers(srv, need);
++        try host.runPark(miss, true);
++    }
++    return .{ .held = true };
++}
++
++pub fn finish(g: Guard) void {
++    if (!g.held) return;
++    spinIn();
++    if (state.admits > 0) state.admits -= 1;
++    spinOut();
++    lockRelease(holderName());
++}
++
++pub fn resident(srv: *Server, conn: *Conn, a: Allocator) void {
++    _ = a;
++    if (!gate(conn)) return;
++    const host = hostOf(srv);
++    var buf: [512]u8 = undefined;
++    const body = std.fmt.bufPrint(&buf, "{{\"resident_mask\":{d},\"lock\":{s}}}", .{
++        host.residentBits(),
++        if (lockHeld()) "true" else "false",
++    }) catch return;
++    conn.sendJson(200, body);
++}
++
++pub fn postPark(srv: *Server, conn: *Conn, a: Allocator, reload: bool) void {
++    if (!gate(conn)) return;
++    const read = http_body.read(conn, a, 64 * 1024) catch {
++        return conn.sendJson(400, "{\"error\":{\"message\":\"park body unreadable\",\"type\":\"invalid_request_error\"}}");
++    };
++    const body = switch (read) {
++        .ok => |b| b,
++        .refused => return conn.sendJson(400, "{\"error\":{\"message\":\"park body refused\",\"type\":\"invalid_request_error\"}}"),
++    };
++    var names: [8][]const u8 = undefined;
++    const nodes = policy.jsonStrings(body, &names) catch {
++        return conn.sendJson(400, "{\"error\":{\"message\":\"park body needs a nodes array\",\"type\":\"invalid_request_error\"}}");
++    };
++    var map_buf: [8]policy.Node = undefined;
++    const map = readMap(&map_buf) catch {
++        return conn.sendJson(500, "{\"error\":{\"message\":\"TF_PARK_RANK_NODES is unset or malformed\",\"type\":\"server_error\"}}");
++    };
++    const mask = policy.maskOf(nodes, map) catch {
++        return conn.sendJson(400, "{\"error\":{\"message\":\"unknown park node\",\"type\":\"invalid_request_error\"}}");
++    };
++    if (admitsNow() != 0) return retry(conn);
++    const who = holderField(body) orelse "peer";
++    lockAcquire(who) catch return retry(conn);
++    defer lockRelease(who);
++    const host = hostOf(srv);
++    host.runPark(mask, reload) catch {
++        return conn.sendJson(500, "{\"error\":{\"message\":\"rank park failed; the process is still up\",\"type\":\"server_error\"}}");
++    };
++    var buf: [256]u8 = undefined;
++    const reply = std.fmt.bufPrint(&buf, "{{\"ok\":true,\"mask\":{d},\"resident_mask\":{d},\"mem_available\":{d}}}", .{
++        mask,
++        host.residentBits(),
++        memAvailable(),
++    }) catch return;
++    conn.sendJson(200, reply);
++}
++
++pub fn postLock(conn: *Conn, a: Allocator, acquire: bool) void {
++    if (!gate(conn)) return;
++    const read = http_body.read(conn, a, 4096) catch {
++        return conn.sendJson(400, "{\"error\":{\"message\":\"lock body unreadable\",\"type\":\"invalid_request_error\"}}");
++    };
++    const body = switch (read) {
++        .ok => |b| b,
++        .refused => return conn.sendJson(400, "{\"error\":{\"message\":\"lock body refused\",\"type\":\"invalid_request_error\"}}"),
++    };
++    const name = holderField(body) orelse "peer";
++    if (acquire) {
++        lockAcquire(name) catch return retry(conn);
++        conn.sendJson(200, "{\"ok\":true}");
++    } else {
++        lockRelease(name);
++        conn.sendJson(200, "{\"ok\":true}");
++    }
++}
++
++fn spinIn() void {
++    while (state.flag.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
++}
++
++fn spinOut() void {
++    state.flag.store(0, .release);
++}
++
++fn admitsNow() u32 {
++    spinIn();
++    defer spinOut();
++    return state.admits;
++}
++
++fn configured() bool {
++    return env("TF_PARK_TOKEN").len > 0;
++}
++
++fn enabled() bool {
++    return configured() and env("TF_PARK_NODES").len > 0;
++}
++
++fn autoLoad() bool {
++    return !std.mem.eql(u8, env("TF_PARK_AUTO"), "0");
++}
++
++fn gate(conn: *Conn) bool {
++    if (!configured()) {
++        conn.sendJson(404, "{\"error\":{\"message\":\"unknown path\",\"type\":\"invalid_request_error\"}}");
++        return false;
++    }
++    if (!authed(conn)) {
++        conn.sendJson(401, "{\"error\":{\"message\":\"park token required\",\"type\":\"authentication_error\"}}");
++        return false;
++    }
++    return true;
++}
++
++fn authed(conn: *Conn) bool {
++    const token = env("TF_PARK_TOKEN");
++    const header = conn.header("Authorization") orelse return false;
++    const prefix = "Bearer ";
++    if (!std.mem.startsWith(u8, header, prefix)) return false;
++    return std.mem.eql(u8, header[prefix.len..], token);
++}
++
++fn holderName() []const u8 {
++    const name = env("TF_PARK_HOLDER");
++    return if (name.len == 0) "deepseek" else name;
++}
++
++fn hostOf(srv: *Server) *LaneHost {
++    return @ptrCast(@alignCast(srv.engine.ctx));
++}
++
++fn neededMask() !u32 {
++    var map_buf: [8]policy.Node = undefined;
++    const map = try readMap(&map_buf);
++    var names: [8][]const u8 = undefined;
++    var n: usize = 0;
++    var parts = std.mem.splitScalar(u8, env("TF_PARK_NODES"), ',');
++    while (parts.next()) |part| {
++        const item = std.mem.trim(u8, part, " \t");
++        if (item.len == 0) continue;
++        if (n >= names.len) return error.TooManyNodes;
++        names[n] = item;
++        n += 1;
++    }
++    return policy.maskOf(names[0..n], map);
++}
++
++fn readMap(buf: []policy.Node) ![]policy.Node {
++    const text = env("TF_PARK_RANK_NODES");
++    if (text.len == 0) return error.BadMap;
++    return policy.parseMap(text, buf);
++}
++
++fn parkPeers(srv: *Server, need: u32) !void {
++    const peers = env("TF_PARK_PEERS");
++    if (peers.len == 0) return;
++    var map_buf: [8]policy.Node = undefined;
++    const map = try readMap(&map_buf);
++    var body_buf: [384]u8 = undefined;
++    const body = try nodesBody(&body_buf, map, need);
++    var parts = std.mem.splitScalar(u8, peers, ',');
++    while (parts.next()) |part| {
++        const base = std.mem.trim(u8, part, " \t");
++        if (base.len == 0) continue;
++        try postPeer(srv, base, body);
++    }
++}
++
++fn nodesBody(buf: []u8, map: []const policy.Node, need: u32) ![]u8 {
++    var n: usize = 0;
++    const head = "{\"nodes\":[";
++    if (head.len > buf.len) return error.NoSpace;
++    @memcpy(buf[0..head.len], head);
++    n = head.len;
++    var first = true;
++    for (map) |node| if (need & (@as(u32, 1) << node.rank) != 0) {
++        if (!first) {
++            if (n + 1 > buf.len) return error.NoSpace;
++            buf[n] = ',';
++            n += 1;
++        }
++        first = false;
++        if (n + node.name.len + 2 > buf.len) return error.NoSpace;
++        buf[n] = '"';
++        n += 1;
++        @memcpy(buf[n..][0..node.name.len], node.name);
++        n += node.name.len;
++        buf[n] = '"';
++        n += 1;
++    };
++    const tail = std.fmt.bufPrint(buf[n..], "],\"holder\":\"{s}\"}}", .{holderName()}) catch return error.NoSpace;
++    return buf[0 .. n + tail.len];
++}
++
++fn postPeer(srv: *Server, base: []const u8, body: []const u8) !void {
++    var url_buf: [384]u8 = undefined;
++    const url = std.fmt.bufPrint(&url_buf, "{s}/admin/park", .{std.mem.trimEnd(u8, base, "/")}) catch return error.BadPeer;
++    var client: std.http.Client = .{ .allocator = std.heap.smp_allocator, .io = srv.io };
++    defer client.deinit();
++    const token = env("TF_PARK_TOKEN");
++    var auth_buf: [160]u8 = undefined;
++    const auth = std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{token}) catch return error.BadPeer;
++    var headers: [1]std.http.Header = .{.{ .name = "Authorization", .value = auth }};
++    var none: [0]std.http.Header = .{};
++    var attempt: u8 = 0;
++    while (attempt < 100) : (attempt += 1) {
++        var response: std.Io.Writer.Allocating = .init(srv.gpa);
++        defer response.deinit();
++        const got = client.fetch(.{
++            .method = .POST,
++            .location = .{ .url = url },
++            .payload = body,
++            .extra_headers = if (token.len == 0) &none else &headers,
++            .response_writer = &response.writer,
++        }) catch {
++            std.log.info("rank park: peer {s} is not up; leaving it", .{base});
++            return;
++        };
++        const code = @intFromEnum(got.status);
++        if (code == 200) return;
++        if (code == 409 or code == 503) {
++            std.Io.sleep(srv.io, .fromMilliseconds(3000), .awake) catch {};
++            continue;
++        }
++        std.log.warn("rank park: peer {s} returned {d}", .{ base, code });
++        return error.PeerParkFailed;
++    }
++    return error.PeerBusy;
++}
++
++fn lockAcquire(name: []const u8) !void {
++    spinIn();
++    defer spinOut();
++    const now = nowMs();
++    const same = state.holder_len > 0 and std.mem.eql(u8, state.holder[0..state.holder_len], name);
++    const stale = state.holder_len > 0 and now - state.held_at > 4 * 60 * 60 * 1000;
++    if (state.holder_len != 0 and !same and !stale) return error.Busy;
++    if (!same or stale) {
++        const copied = @min(name.len, state.holder.len);
++        @memcpy(state.holder[0..copied], name[0..copied]);
++        state.holder_len = copied;
++        state.depth = 1;
++    } else state.depth += 1;
++    state.held_at = now;
++}
++
++fn lockRelease(name: []const u8) void {
++    spinIn();
++    defer spinOut();
++    if (state.holder_len == 0) return;
++    if (!std.mem.eql(u8, state.holder[0..state.holder_len], name)) return;
++    if (state.depth > 0) state.depth -= 1;
++    if (state.depth == 0) state.holder_len = 0;
++}
++
++fn lockHeld() bool {
++    spinIn();
++    defer spinOut();
++    return state.holder_len > 0;
++}
++
++fn holderField(body: []const u8) ?[]const u8 {
++    const key = "\"holder\":\"";
++    const at = std.mem.indexOf(u8, body, key) orelse return null;
++    const start = at + key.len;
++    const end = std.mem.indexOfScalarPos(u8, body, start, '"') orelse return null;
++    return body[start..end];
++}
++
++const wall = struct {
++    const Ts = extern struct { sec: i64, nsec: i64 };
++    extern "c" fn clock_gettime(clk: i32, ts: *Ts) i32;
++};
++
++fn nowMs() i64 {
++    var ts: wall.Ts = undefined;
++    if (wall.clock_gettime(0, &ts) != 0) return 0;
++    return ts.sec * 1000 + @divTrunc(ts.nsec, 1_000_000);
++}
++
++fn env(name: [*:0]const u8) []const u8 {
++    const v = std.c.getenv(name) orelse return "";
++    return std.mem.span(v);
++}
++
++pub fn retry(conn: *Conn) void {
++    conn.sendJson(503, "{\"error\":{\"message\":\"the sparks are busy; retry\",\"type\":\"server_error\"}}");
++}
++
++fn memAvailable() u64 {
++    const fd = std.c.open("/proc/meminfo", .{}, @as(c_uint, 0));
++    if (fd < 0) return 0;
++    defer _ = std.c.close(fd);
++    var buf: [4096]u8 = undefined;
++    const n = std.c.read(fd, &buf, buf.len);
++    if (n <= 0) return 0;
++    const text = buf[0..@intCast(n)];
++    const key = "MemAvailable:";
++    const at = std.mem.indexOf(u8, text, key) orelse return 0;
++    var rest = text[at + key.len ..];
++    while (rest.len > 0 and (rest[0] == ' ' or rest[0] == '\t')) rest = rest[1..];
++    var end: usize = 0;
++    while (end < rest.len and rest[end] >= '0' and rest[end] <= '9') end += 1;
++    const kb = std.fmt.parseInt(u64, rest[0..end], 10) catch return 0;
++    return kb * 1024;
++}
+diff --git a/zig/src/server/rank_park_policy.zig b/zig/src/server/rank_park_policy.zig
+new file mode 100644
+index 000000000..212b81db5
+--- /dev/null
++++ b/zig/src/server/rank_park_policy.zig
+@@ -0,0 +1,83 @@
++//! Which ranks a park request names. No GPU and no server state, so `zig test` covers it.
++const std = @import("std");
++
++pub const Node = struct { rank: u5, name: []const u8 };
++
++pub fn maskOf(want: []const []const u8, map: []const Node) !u32 {
++    var bits: u32 = 0;
++    for (want) |name| {
++        var found = false;
++        for (map) |node| if (std.mem.eql(u8, node.name, name)) {
++            bits |= @as(u32, 1) << node.rank;
++            found = true;
++        };
++        if (!found) return error.UnknownNode;
++    }
++    return bits;
++}
++
++pub fn missing(resident: u32, need: u32) u32 {
++    return need & ~resident;
++}
++
++/// `0=spark-sgta,1=spark-s0` into `out`.
++pub fn parseMap(text: []const u8, out: []Node) ![]Node {
++    var n: usize = 0;
++    var parts = std.mem.splitScalar(u8, text, ',');
++    while (parts.next()) |part| {
++        const item = std.mem.trim(u8, part, " \t");
++        if (item.len == 0) continue;
++        const eq = std.mem.indexOfScalar(u8, item, '=') orelse return error.BadMap;
++        const rank = std.fmt.parseInt(u5, item[0..eq], 10) catch return error.BadMap;
++        const name = item[eq + 1 ..];
++        if (name.len == 0) return error.BadMap;
++        if (n >= out.len) return error.TooManyNodes;
++        out[n] = .{ .rank = rank, .name = name };
++        n += 1;
++    }
++    if (n == 0) return error.BadMap;
++    return out[0..n];
++}
++
++/// Quoted strings inside the first JSON array. The park body is `{"nodes":["spark-s0"]}`.
++pub fn jsonStrings(body: []const u8, out: [][]const u8) ![][]const u8 {
++    const open = std.mem.indexOfScalar(u8, body, '[') orelse return error.BadJson;
++    const close = std.mem.indexOfScalarPos(u8, body, open, ']') orelse return error.BadJson;
++    var n: usize = 0;
++    var i: usize = open + 1;
++    const list = body[0..close];
++    while (i < list.len) : (i += 1) {
++        if (list[i] != '"') continue;
++        const start = i + 1;
++        const end = std.mem.indexOfScalarPos(u8, list, start, '"') orelse return error.BadJson;
++        if (n >= out.len) return error.TooManyNodes;
++        out[n] = list[start..end];
++        n += 1;
++        i = end;
++    }
++    return out[0..n];
++}
++
++test "spark-s0 is rank 1 and both nodes are both bits" {
++    const map = [_]Node{ .{ .rank = 0, .name = "spark-sgta" }, .{ .rank = 1, .name = "spark-s0" } };
++    try std.testing.expectEqual(@as(u32, 0b10), try maskOf(&.{"spark-s0"}, &map));
++    try std.testing.expectEqual(@as(u32, 0b11), try maskOf(&.{ "spark-sgta", "spark-s0" }, &map));
++    try std.testing.expectError(error.UnknownNode, maskOf(&.{"other"}, &map));
++}
++
++test "a parked rank 1 is the only rank a later load needs" {
++    try std.testing.expectEqual(@as(u32, 0b10), missing(0b01, 0b11));
++    try std.testing.expectEqual(@as(u32, 0), missing(0b11, 0b11));
++    try std.testing.expectEqual(@as(u32, 0b01), missing(0b10, 0b11));
++}
++
++test "the rank map and the park body parse" {
++    var nodes: [4]Node = undefined;
++    const map = try parseMap("0=spark-sgta, 1=spark-s0", &nodes);
++    try std.testing.expectEqual(@as(usize, 2), map.len);
++    try std.testing.expectEqual(@as(u5, 1), map[1].rank);
++    var names: [4][]const u8 = undefined;
++    const got = try jsonStrings("{\"nodes\":[\"spark-s0\"]}", &names);
++    try std.testing.expectEqualStrings("spark-s0", got[0]);
++    try std.testing.expectEqual(@as(u32, 0b10), try maskOf(got, map));
++}
+diff --git a/zig/src/server/routes.zig b/zig/src/server/routes.zig
+index 276fd5f33..a2d78cb5c 100644
+--- a/zig/src/server/routes.zig
++++ b/zig/src/server/routes.zig
+@@ -10,6 +10,7 @@ const anthropic = @import("anthropic.zig");
+ const tokens = @import("tokens.zig");
+ const decisions = @import("decisions.zig");
+ const status = @import("status_routes.zig");
++const rank_park = @import("rank_park.zig");
+ const Server = @import("server.zig").Server;
+ const Conn = http_conn.Conn;
+ const Allocator = std.mem.Allocator;
+@@ -44,6 +45,7 @@ pub fn unknown(conn: *Conn, a: Allocator) void {
+ 
+ fn get(srv: *Server, conn: *Conn, a: Allocator) void {
+     const route = auth.routePath(conn.path);
++    if (std.mem.eql(u8, route, "/admin/resident")) return rank_park.resident(srv, conn, a);
+     if (responses.route(route)) |rid| if (rid.len > 0) return responses.get(srv, conn, a, rid);
+     if (std.mem.eql(u8, route, "/metrics") or std.mem.eql(u8, route, "/v1/metrics")) return status.metrics(srv, conn, a);
+     if (std.mem.eql(u8, route, "/dashboard")) return status.dashboard(srv, conn, a);
+@@ -60,6 +62,10 @@ fn discardBody(conn: *Conn, a: Allocator) void {
+ 
+ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+     const route = auth.routePath(conn.path);
++    if (std.mem.eql(u8, route, "/admin/park")) return rank_park.postPark(srv, conn, a, false);
++    if (std.mem.eql(u8, route, "/admin/unpark")) return rank_park.postPark(srv, conn, a, true);
++    if (std.mem.eql(u8, route, "/admin/lock")) return rank_park.postLock(conn, a, true);
++    if (std.mem.eql(u8, route, "/admin/unlock")) return rank_park.postLock(conn, a, false);
+     if (std.mem.endsWith(u8, route, "/decisions")) return decisions.post(srv, conn, a);
+     if (anthropic.route(conn.path)) return anthropic.post(srv, conn, a);
+     if (responses.route(route)) |rid| if (rid.len == 0) return responses.post(srv, conn, a);
+@@ -69,5 +75,10 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
+         discardBody(conn, a);
+         return unknown(conn, a);
+     }
++    const guard = rank_park.prepare(srv) catch {
++        discardBody(conn, a);
++        return rank_park.retry(conn);
++    };
++    defer rank_park.finish(guard);
+     openai.post(srv, conn, a, is_chat);
+ }

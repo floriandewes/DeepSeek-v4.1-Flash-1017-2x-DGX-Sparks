@@ -328,3 +328,12 @@ api_header_file() {
   local h="$STATE_DIR/curl-auth-header"
   ( umask 077; printf 'Authorization: Bearer %s\n' "$(head -n 1 "$API_KEY_FILE" | sed 's/^[^:]*: *//')" > "$h" ) && echo "$h"
 }
+
+# Rank park reaches both containers. Empty stays empty; local.sh sets the values.
+export TF_PARK_TOKEN="${TF_PARK_TOKEN:-}"
+export TF_PARK_HOLDER="${TF_PARK_HOLDER:-deepseek}"
+export TF_PARK_RANK_NODES="${TF_PARK_RANK_NODES:-0=spark-sgta,1=spark-s0}"
+export TF_PARK_NODES="${TF_PARK_NODES:-spark-sgta,spark-s0}"
+export TF_PARK_PEERS="${TF_PARK_PEERS:-}"
+export TF_PARK_AUTO="${TF_PARK_AUTO:-1}"
+

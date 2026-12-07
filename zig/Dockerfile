@@ -45,7 +45,7 @@ RUN git init -q /tensorfold && cd /tensorfold && git remote add origin "${TF_REP
     test "$(git rev-parse HEAD)" = "${TF_REF}"
 COPY zig/patches /opt/tf-patches
 RUN cd /tensorfold && \
-    for p in /opt/tf-patches/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done
+    for p in /opt/tf-patches/*.patch; do [ -e "$p" ] || continue; echo "applying $p"; git apply --check "$p" && git apply "$p" || exit 1; done && /opt/zig/zig test zig/src/server/rank_park_policy.zig
 RUN cd /tensorfold && /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Dsm=${SM} -Doptimize=ReleaseFast \
       --prefix /opt/tensorfold -j"$(nproc)" install native && \
     test -x /opt/tensorfold/native/bin/tensorfold-native && test -x /opt/tensorfold/bin/tf-dsv41-lanes && \
