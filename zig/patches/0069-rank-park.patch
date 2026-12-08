@@ -214,10 +214,10 @@ index 40006aaec..9b20ee854 100644
                  if (spill) |sd| {
                      const left = sd.flush(sd.flush_ns);
 diff --git a/zig/src/families/dsv41/model.zig b/zig/src/families/dsv41/model.zig
-index aa68d3d9b..df8537327 100644
+index aa68d3d9b..9ecea59f9 100644
 --- a/zig/src/families/dsv41/model.zig
 +++ b/zig/src/families/dsv41/model.zig
-@@ -98,6 +98,14 @@ pub const Model = struct {
+@@ -98,6 +98,15 @@ pub const Model = struct {
      cache_file: std.Io.File,
      ix: rank_cache.Index,
      w: weights.Weights,
@@ -229,10 +229,11 @@ index aa68d3d9b..df8537327 100644
 +    park_arena_bytes: usize = 0,
 +    park_scratch: bool = false,
 +    heavy: bool = true,
++    shell: bool = false, // boot parked: w holds shapes, and loadLive replaces it on the first completion
      fan: prompt2d.Fan,
      comm: comm_mod.Comm,
      rdma_mod: ?cuda.Module = null, // the RDMA kernels (TP2's ring or world 4's rings)
-@@ -243,6 +251,14 @@ pub const Model = struct {
+@@ -243,6 +252,14 @@ pub const Model = struct {
          errdefer m.cache_file.close(io);
          const sp = try prompt2d.split(o.rank, o.world);
          m.w = try weights.load(gpa, d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = io } }, c.*, sp, o.drafts);
@@ -247,7 +248,20 @@ index aa68d3d9b..df8537327 100644
          errdefer m.w.deinit();
          if (o.drafts and m.w.dspark == null) return error.NoDrafter;
  
-@@ -527,6 +543,55 @@ pub const Model = struct {
+@@ -432,6 +449,12 @@ pub const Model = struct {
+         m.vocab = sp.world * (if (m.two) |t| t.hw[0] + t.hw[1] else m.w.head.n); // 2D: both pairs' vocabulary parts
+         m.logits = try a.alloc(f32, round.max_rows * m.vocab);
+         if (mode != .off or window != pool) m.notePlan(mode, pl);
++        if (weights.bootWanted()) {
++            m.releaseScratch();
++            m.heavy = false;
++            m.shell = true;
++            std.log.info("rank park: rank {d} booted parked; weights stay on disk until a completion", .{m.rank});
++        }
+         return m;
+     }
+ 
+@@ -527,6 +550,55 @@ pub const Model = struct {
          return buf[0..ns];
      }
  
@@ -305,10 +319,10 @@ index aa68d3d9b..df8537327 100644
          m.stream.synchronize() catch {};
 diff --git a/zig/src/families/dsv41/model_park.zig b/zig/src/families/dsv41/model_park.zig
 new file mode 100644
-index 000000000..e079d80a1
+index 000000000..136b79674
 --- /dev/null
 +++ b/zig/src/families/dsv41/model_park.zig
-@@ -0,0 +1,82 @@
+@@ -0,0 +1,86 @@
 +//! Drop one DeepSeek rank's weights without leaving the process or the link.
 +const std = @import("std");
 +const cuda = @import("cuda");
@@ -336,8 +350,12 @@ index 000000000..e079d80a1
 +
 +pub fn restore(m: *Model) !void {
 +    if (m.heavy) return;
++    if (m.shell) {
++        m.w.deinit();
++        m.shell = false;
++    }
 +    const sp = try prompt2d.split(m.rank, m.world);
-+    m.w = try weights.load(m.gpa, m.ctx.d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = m.io } }, m.cfg, sp, m.park_drafts);
++    m.w = try weights.loadLive(m.gpa, m.ctx.d, .{ .cache = .{ .file = m.cache_file, .index = &m.ix, .io = m.io } }, m.cfg, sp, m.park_drafts);
 +    errdefer m.w.deinit();
 +    m.eng.w = &m.w;
 +    // The arena (KV, the drafter, the round) stays allocated across a weight shed unless it is rebuilt here.
@@ -391,6 +409,18 @@ index 000000000..e079d80a1
 +    const kb = std.fmt.parseInt(u64, rest[0..end], 10) catch return 0;
 +    return kb * 1024;
 +}
+diff --git a/zig/src/families/dsv41/native.zig b/zig/src/families/dsv41/native.zig
+index 51644e441..8f1d04f4f 100644
+--- a/zig/src/families/dsv41/native.zig
++++ b/zig/src/families/dsv41/native.zig
+@@ -238,6 +238,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
+     st.m = try model.Model.open(gpa, io, ctx, mo);
+     errdefer st.m.close();
+     st.lanes = lanes_mod.Lanes.init(gpa, st.m);
++    if (!st.m.heavy) st.lanes.resident = 0;
+     // a start refused past here (a fingerprint mismatch at openPair, a store that does not open) frees the frames the
+     // agreement wrote through the lanes (the hello: leaked on the mismatch path before); rank 1 ends on its own
+     errdefer st.lanes.wire.deinit(gpa);
 diff --git a/zig/src/families/dsv41/prompt.zig b/zig/src/families/dsv41/prompt.zig
 index d77e94b1a..e7c9fe0f6 100644
 --- a/zig/src/families/dsv41/prompt.zig
@@ -416,8 +446,167 @@ index d77e94b1a..e7c9fe0f6 100644
      pub fn useShard(ch: *Chunk, e: *const Engine, a: *Arena, fetch_rows: usize, positions: usize) !void {
          const c = e.c;
          ch.sf_rows = fetch_rows;
+diff --git a/zig/src/families/dsv41/weights.zig b/zig/src/families/dsv41/weights.zig
+index 0ae97455f..12a3f3c25 100644
+--- a/zig/src/families/dsv41/weights.zig
++++ b/zig/src/families/dsv41/weights.zig
+@@ -272,7 +272,8 @@ const Loader = struct {
+     direct: ?dio.File = null, // the cache reopened for direct reads (no page cache to fill and then reclaim)
+     span_bytes: u64 = 0, // bytes read as spans and the time they took, for the load's log line
+     span_ns: u64 = 0,
+-    plain_count: usize = 0, // mixed pack float linears loaded (the model card's "mixed pack: N float linears")
++    plain_count: usize = 0, // mixed pack float linears loaded (the model card text)
++    meta: bool = false, // TF_PARK_BOOT: shapes from the index, no tensor bytes and no device buffers
+ 
+     fn deinit(L: *Loader) void {
+         L.host.deinit(L.gpa);
+@@ -282,6 +283,7 @@ const Loader = struct {
+     }
+ 
+     fn upload(L: *Loader, name: []const u8, bytes: []const u8) !u64 {
++        if (L.meta) return 0;
+         var b = try cuda.DeviceBuffer.alloc(L.d, bytes.len);
+         errdefer b.free();
+         try b.upload(0, bytes);
+@@ -368,6 +370,7 @@ const Loader = struct {
+ 
+     /// plain(name, dtype).cuda(): the entry as it is.
+     fn plain(L: *Loader, tensor: []const u8, dtype: ?rank_cache.DType) !u64 {
++        if (L.meta) return 0;
+         var kb: [256]u8 = undefined;
+         return L.upload(tensor, try L.entry(try plan.plainKey(&kb, tensor, dtype)));
+     }
+@@ -400,6 +403,7 @@ const Loader = struct {
+     fn plainLinear(L: *Loader, name: []const u8, key: []const u8) !Linear {
+         const s = try L.shape2(key);
+         if (s.dtype != .bf16) return error.UnsupportedPlainLinear;
++        if (L.meta) return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(s.shape[1]), .n = @intCast(s.shape[0]), .k2 = 0, .plain = 0 };
+         const ptr = try L.upload(name, try L.entry(key));
+         L.plain_count += 1;
+         return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(s.shape[1]), .n = @intCast(s.shape[0]), .k2 = 0, .plain = ptr };
+@@ -418,6 +422,11 @@ const Loader = struct {
+             const key = try plan.plainKey(&pbk, name, null);
+             if (L.has(key, name)) return L.plainLinear(name, key);
+         }
++        if (L.meta) {
++            const t = try L.shape(try plan.partKey(&kb, prefix, cols, rows, "tr"));
++            if (t[2] % 8 != 0 or t[1] % 8 != 0) return error.UnexpectedTensor;
++            return .{ .words = 0, .suh = 0, .svh = 0, .k = @intCast(t[0] * 16), .n = @intCast(t[1] * 16), .k2 = @intCast(t[2] / 8) };
++        }
+         const tr = try L.entry(try plan.partKey(&kb, prefix, cols, rows, "tr"));
+         const t = try L.shape(try plan.partKey(&kb, prefix, cols, rows, "tr"));
+         const kt = t[0];
+@@ -456,6 +465,28 @@ const Loader = struct {
+         const width = gu[1] - gu[0];
+         const down_k = half[1] - half[0];
+         const down_n = if (dcols) |dc| dc[1] - dc[0] else d;
++        if (L.meta) return .{
++            .trellis = 0,
++            .gate_ptr = 0,
++            .up_ptr = 0,
++            .down_ptr = 0,
++            .gate_k2 = 0,
++            .up_k2 = 0,
++            .down_k2 = 0,
++            .suh_g = 0,
++            .suh_u = 0,
++            .svh_g = 0,
++            .svh_u = 0,
++            .suh_d = 0,
++            .svh_d = 0,
++            .count = @intCast(e_count),
++            .dims = @intCast(d),
++            .width = @intCast(width),
++            .k2_gu = .{ 0, 0 },
++            .k2_d = .{ 0, 0 },
++            .down_k = @intCast(down_k),
++            .down_n = @intCast(down_n),
++        };
+         var kb: [256]u8 = undefined;
+         var nb: [256]u8 = undefined;
+         const prefixes = try L.gpa.alloc([3][]u8, e_count);
+@@ -571,7 +602,7 @@ const Loader = struct {
+         lay.wq_b = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.wq_b", .{p}), s.wqB(c), null);
+         lay.wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.wkv", .{p}), null, null);
+         lay.kv_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.kv_norm.weight", .{p}), null);
+-        {
++        if (!L.meta) {
+             var kb: [256]u8 = undefined;
+             const name = try std.fmt.bufPrint(&nb, "{s}.attn.attn_sink", .{p});
+             const all = try L.entry(try plan.plainKey(&kb, name, .f32));
+@@ -594,17 +625,19 @@ const Loader = struct {
+         }
+         if (c.index_sources.has(i)) {
+             lay.idx_wq_b = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wq_b", .{p}), null, null);
+-            const name = try std.fmt.bufPrint(&nb, "{s}.attn.indexer.weights_proj.weight", .{p});
+-            var kb: [256]u8 = undefined;
+-            const f32s = try L.entry(try plan.plainKey(&kb, name, .f32));
+-            lay.idx_proj = try L.upload(name, f32s);
+-            // Model.__init__: idx_proj.to(float16), the stored f16 values back (the f32 copy widened them exactly)
+-            try L.aux.resize(L.gpa, f32s.len / 2);
+-            for (0..f32s.len / 4) |k| {
+-                const v: f32 = @bitCast(std.mem.readInt(u32, f32s[4 * k ..][0..4], .little));
+-                std.mem.writeInt(u16, L.aux.items[2 * k ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little);
++            if (!L.meta) {
++                const name = try std.fmt.bufPrint(&nb, "{s}.attn.indexer.weights_proj.weight", .{p});
++                var kb: [256]u8 = undefined;
++                const f32s = try L.entry(try plan.plainKey(&kb, name, .f32));
++                lay.idx_proj = try L.upload(name, f32s);
++                // Model.__init__: idx_proj.to(float16), the stored f16 values back (the f32 copy widened them exactly)
++                try L.aux.resize(L.gpa, f32s.len / 2);
++                for (0..f32s.len / 4) |k| {
++                    const v: f32 = @bitCast(std.mem.readInt(u32, f32s[4 * k ..][0..4], .little));
++                    std.mem.writeInt(u16, L.aux.items[2 * k ..][0..2], @bitCast(@as(f16, @floatCast(v))), .little);
++                }
++                lay.idx_proj_h = try L.upload(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.weights_proj_h", .{p}), L.aux.items);
+             }
+-            lay.idx_proj_h = try L.upload(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.weights_proj_h", .{p}), L.aux.items);
+             if (c.kv_sources.has(i)) {
+                 lay.idx_wk = try L.linear(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.wk", .{p}), null, null);
+                 lay.idx_k_norm = try L.plain(try std.fmt.bufPrint(&nb, "{s}.attn.indexer.k_norm.weight", .{p}), null);
+@@ -617,6 +650,7 @@ const Loader = struct {
+         if (c.engram_layers.has(i)) {
+             lay.engram_wkv = try L.linear(try std.fmt.bufPrint(&nb, "{s}.engram.wkv", .{p}), s.engramCols(c), s.range(s.engramRows(c)));
+             if (s.pair != null) lay.engram_wkv.?.plan_n = @intCast((c.hc + 1) * c.hidden);
++            if (L.meta) return lay;
+             var kb: [256]u8 = undefined;
+             const q = try L.gpa.dupe(u8, try L.entry(try plan.plainKey(&kb, try std.fmt.bufPrint(&nb, "{s}.engram.q_weight", .{p}), .f32)));
+             defer L.gpa.free(q);
+@@ -636,16 +670,30 @@ const Loader = struct {
+ 
+ /// Every tensor of rank `s` on device `d`, from `src` (weights.py _load, in its order).
+ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool) !Weights {
++    return loadMode(gpa, d, src, c, s, dspark, bootWanted());
++}
++
++/// The tensors, even when TF_PARK_BOOT asked the first open for shapes only.
++pub fn loadLive(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool) !Weights {
++    return loadMode(gpa, d, src, c, s, dspark, false);
++}
++
++pub fn bootWanted() bool {
++    const v = std.c.getenv("TF_PARK_BOOT") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "1");
++}
++
++fn loadMode(gpa: std.mem.Allocator, d: *const cuda.Driver, src: Source, c: Config, s: plan.Split, dspark: bool, meta: bool) !Weights {
+     var w: Weights = .{ .gpa = gpa };
+     errdefer w.deinit();
+-    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w };
++    var L: Loader = .{ .gpa = gpa, .d = d, .src = src, .w = &w, .meta = meta };
+     defer L.deinit();
+     var pf: Prefetch = undefined;
+     var pf_chunks: [][2]u64 = &.{};
+     defer gpa.free(pf_chunks);
+     var pf_on = false;
+     defer if (pf_on) pf.finish();
+-    if (src == .cache and Prefetch.on()) {
++    if (!meta and src == .cache and Prefetch.on()) {
+         const rc = src.cache;
+         pf_chunks = try Prefetch.plan(gpa, rc.index, Prefetch.chunk);
+         pf = .{ .io = rc.io, .fd = rc.file.handle, .chunks = pf_chunks };
 diff --git a/zig/src/native/cuda.zig b/zig/src/native/cuda.zig
-index ecf424730..bd4d45569 100644
+index ecf424730..eb311f6f3 100644
 --- a/zig/src/native/cuda.zig
 +++ b/zig/src/native/cuda.zig
 @@ -313,6 +313,18 @@ const Host = struct {
@@ -439,12 +628,38 @@ index ecf424730..bd4d45569 100644
              .release = struct {
                  fn f(p: *anyopaque, s: *lanes.Stream) void {
                      const x = bind(p);
+@@ -412,7 +424,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, o: api.O
+             return null;
+         }
+     };
+-    const model = cuda.usage(false).device - held0;
++    var model = cuda.usage(false).device - held0;
++    if (parkBoot()) model += parkWeightBytes();
+     const after = try pool(a, io, &g.ctx, problem) orelse return null;
+     for ([_]Pool{ before, after }, [_][]const u8{ "the weights' check", "the streams' admission" }) |p, what| if (p.parked >= 1 << 28) {
+         std.log.info("CUDA budget for {s} counts the {d:.2} GiB free on the per-CPU page lists beyond their resting level (neither MemFree nor MemAvailable does)", .{ what, toGib(p.parked) });
+@@ -622,3 +635,15 @@ test "a cancel during a long prompt stops it, and the next request's reply is un
+     }
+     try std.testing.expectEqual(@as(usize, 40), restored.tokens.items.len);
+ }
++
++fn parkBoot() bool {
++    const v = std.c.getenv("TF_PARK_BOOT") orelse return false;
++    return std.mem.eql(u8, std.mem.span(v), "1");
++}
++
++fn parkWeightBytes() u64 {
++    const v = std.c.getenv("TF_PARK_WEIGHT_GIB") orelse return 0;
++    const g = std.fmt.parseFloat(f64, std.mem.span(v)) catch return 0;
++    if (g <= 0) return 0;
++    return @intFromFloat(g * (1 << 30));
++}
 diff --git a/zig/src/server/rank_park.zig b/zig/src/server/rank_park.zig
 new file mode 100644
-index 000000000..64076f46b
+index 000000000..ffcb2ef6d
 --- /dev/null
 +++ b/zig/src/server/rank_park.zig
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,361 @@
 +//! Token-protected park API. A request for this model asks peers to free the nodes it needs, then reloads only the missing ranks.
 +const std = @import("std");
 +const api = @import("engine_api");
@@ -468,7 +683,16 @@ index 000000000..64076f46b
 +pub const Guard = struct { held: bool = false };
 +
 +pub fn prepare(srv: *Server) !Guard {
-+    if (!enabled()) return .{};
++    if (!enabled()) {
++        if (!autoLoad() or !std.mem.eql(u8, env("TF_PARK_BOOT"), "1")) return .{};
++        const host = hostOf(srv);
++        const need = neededMask() catch return .{};
++        const miss = policy.missing(host.residentBits(), need);
++        if (miss == 0) return .{};
++        if (srv.generating.load(.seq_cst) != 0) return error.Busy;
++        try host.runPark(miss, true);
++        return .{};
++    }
 +    const name = holderName();
 +    try lockAcquire(name);
 +    errdefer lockRelease(name);
