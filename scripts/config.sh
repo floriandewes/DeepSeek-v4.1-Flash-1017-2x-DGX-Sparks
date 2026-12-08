@@ -117,7 +117,7 @@ CONTAINER_NAME="${CONTAINER_NAME:-dsv41-1017-exl3-tf}"   # the same name on both
 # ---------------------------------------------------------------- serving
 SERVED_NAME="${SERVED_NAME:-DeepSeek-V4.1-Flash-1017}"
 HOST="${HOST:-0.0.0.0}"
-PORT="${PORT:-8888}"
+PORT="${PORT:-8890}"
 # A request's positions at most (prompt and reply). The model's window is 1,048,576 tokens. The streams share a pool of
 # CONTEXT positions (rank 1's --pool is rank 0's --context), so PARALLEL streams at the full window take turns.
 CONTEXT="${CONTEXT:-1048576}"

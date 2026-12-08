@@ -221,6 +221,9 @@ if (( ! DRY )); then
   # Counted as the engine's startup budget counts it (0119): MemAvailable plus the pages parked on the per-CPU free
   # lists (scripts/memavail.sh). Right after an image build or copy those drain for a minute or two: wait up to
   # MIN_AVAIL_WAIT_S for both Sparks before refusing.
+  # shellcheck source=scripts/park-peers.sh
+  source ./scripts/park-peers.sh
+  park_peers
   if (( MIN_AVAIL_GIB > 0 )); then
     await_memory || true
     here_gb=$HERE_GB
